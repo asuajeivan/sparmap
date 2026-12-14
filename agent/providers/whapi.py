@@ -10,6 +10,9 @@ logger = logging.getLogger("agentkit")
 
 WHAPI_BASE = "https://gate.whapi.cloud"
 
+# Whapi puede tardar >5s (default de httpx) en confirmar, sobre todo con link preview
+WHAPI_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+
 
 class ProveedorWhapi(ProveedorWhatsApp):
     """Proveedor de WhatsApp usando Whapi.cloud."""
@@ -74,12 +77,16 @@ class ProveedorWhapi(ProveedorWhatsApp):
 
         chat_id = telefono if "@" in telefono else f"{telefono}@s.whatsapp.net"
 
-        async with httpx.AsyncClient() as client:
-            r = await client.post(
-                f"{WHAPI_BASE}/messages/text",
-                headers=self._headers(),
-                json={"to": chat_id, "body": mensaje},
-            )
+        async with httpx.AsyncClient(timeout=WHAPI_TIMEOUT) as client:
+            try:
+                r = await client.post(
+                    f"{WHAPI_BASE}/messages/text",
+                    headers=self._headers(),
+                    json={"to": chat_id, "body": mensaje},
+                )
+            except httpx.HTTPError as e:
+                logger.error(f"Error Whapi enviar_mensaje a {telefono}: {type(e).__name__} {e}")
+                return False
             if r.status_code not in (200, 201):
                 logger.error(f"Error Whapi enviar_mensaje: {r.status_code} — {r.text}")
                 return False
@@ -102,14 +109,18 @@ class ProveedorWhapi(ProveedorWhatsApp):
         chat_id = telefono if "@" in telefono else f"{telefono}@s.whatsapp.net"
         filename = nombre or archivo.name
 
-        async with httpx.AsyncClient() as client:
-            with open(archivo, "rb") as f:
-                r = await client.post(
-                    f"{WHAPI_BASE}/messages/document",
-                    headers={"Authorization": f"Bearer {self.token}"},
-                    data={"to": chat_id, "caption": caption or ""},
-                    files={"media": (filename, f, "application/pdf")},
-                )
+        async with httpx.AsyncClient(timeout=WHAPI_TIMEOUT) as client:
+            try:
+                with open(archivo, "rb") as f:
+                    r = await client.post(
+                        f"{WHAPI_BASE}/messages/document",
+                        headers={"Authorization": f"Bearer {self.token}"},
+                        data={"to": chat_id, "caption": caption or ""},
+                        files={"media": (filename, f, "application/pdf")},
+                    )
+            except httpx.HTTPError as e:
+                logger.error(f"Error Whapi documento a {telefono}: {type(e).__name__} {e}")
+                return False
             if r.status_code not in (200, 201):
                 logger.error(f"Error Whapi documento: {r.status_code} — {r.text}")
                 return False
@@ -121,7 +132,7 @@ class ProveedorWhapi(ProveedorWhatsApp):
         if not self.token or not media_id:
             return None
 
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=WHAPI_TIMEOUT) as client:
             r = await client.get(
                 f"{WHAPI_BASE}/media/{media_id}",
                 headers={"Authorization": f"Bearer {self.token}"},

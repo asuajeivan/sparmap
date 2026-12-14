@@ -228,15 +228,19 @@ def intentar_respuesta_rapida(mensaje: str, historial: list[dict]) -> str | None
     if len(norm) < 2:
         return None
 
+    # Si el mensaje menciona productos o intencion de compra, la IA debe
+    # responderlo aunque empiece con un saludo ("hola tienen cable 12?")
+    relevante = _es_relevante(norm)
+
     # Saludo → bienvenida (solo si no hay historial o historial muy corto)
-    if _coincide(norm, _PATRONES_SALUDO):
+    if not relevante and _coincide(norm, _PATRONES_SALUDO):
         if len(historial) <= 2:
             return _BIENVENIDA.format(saludo=_saludo_por_hora())
         # Si ya hay conversacion, un saludo corto sin bienvenida completa
         return f"{_saludo_por_hora()}! En que te puedo ayudar?"
 
     # Horario
-    if _coincide(norm, _PATRONES_HORARIO):
+    if not relevante and _coincide(norm, _PATRONES_HORARIO):
         return _HORARIO
 
     # Ubicacion
@@ -249,7 +253,7 @@ def intentar_respuesta_rapida(mensaje: str, historial: list[dict]) -> str | None
 
     # Contacto / vendedores (si el mensaje habla de un producto, que lo maneje la IA)
     pide_contacto = any(re.search(rf"\b{re.escape(p)}\b", norm) for p in _PATRONES_CONTACTO)
-    if pide_contacto and not _es_relevante(norm):
+    if pide_contacto and not relevante:
         return CONTACTO
 
     # ── Filtro de relevancia (Capa 1) ────────────────────────────────────────
@@ -260,7 +264,7 @@ def intentar_respuesta_rapida(mensaje: str, historial: list[dict]) -> str | None
     #     un tema (ej: "me da el primero", "si dame ese") → dejar que la IA maneje
     palabras_msg = norm.split()
     tiene_historial = len(historial) >= 4
-    if len(palabras_msg) >= 3 and not _es_relevante(norm) and not tiene_historial:
+    if len(palabras_msg) >= 3 and not relevante and not tiene_historial:
         return _RESPUESTA_FUERA_DE_CONTEXTO
 
     # Relevante o ambiguo → dejar que la API lo maneje
