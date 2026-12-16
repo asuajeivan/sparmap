@@ -9,9 +9,12 @@ Funciona con cualquier proveedor (Twilio, Meta) gracias a la capa de providers.
 import os
 import asyncio
 import logging
+import secrets
+from collections import OrderedDict
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import Depends, FastAPI, Request, HTTPException
 from fastapi.responses import PlainTextResponse, FileResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from dotenv import load_dotenv
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -124,10 +127,29 @@ async def health_check():
     return {"status": "ok", "service": "agentkit"}
 
 
+_basic = HTTPBasic(auto_error=False)
+
+
+def _exigir_clave_reporte(credenciales: HTTPBasicCredentials | None = Depends(_basic)):
+    """
+    Protege los datos financieros. El navegador pide usuario y clave: el usuario
+    puede ser cualquiera, la clave es REPORTE_CLAVE. Sin REPORTE_CLAVE, queda cerrado.
+    """
+    clave = os.getenv("REPORTE_CLAVE", "")
+    if not clave:
+        raise HTTPException(status_code=503, detail="Reportes deshabilitados: falta REPORTE_CLAVE")
+    if not credenciales or not secrets.compare_digest(credenciales.password.encode(), clave.encode()):
+        raise HTTPException(
+            status_code=401, detail="Clave incorrecta", headers={"WWW-Authenticate": "Basic"}
+        )
+
+
 @app.get("/output/{filename}")
-async def servir_output(filename: str):
-    """Sirve archivos de la carpeta output (PDFs de cotizaciones/reportes)."""
+async def servir_output(filename: str, credenciales: HTTPBasicCredentials | None = Depends(_basic)):
+    """Sirve PDFs de la carpeta output. Solo las cotizaciones (COT-) son publicas."""
     from pathlib import Path
+    if not filename.startswith("COT-"):
+        _exigir_clave_reporte(credenciales)
     filepath = Path(__file__).parent.parent / "output" / filename
     if not filepath.exists() or not filepath.is_file():
         raise HTTPException(status_code=404, detail="Archivo no encontrado")
@@ -143,96 +165,135 @@ async def webhook_verificacion(request: Request):
     return {"status": "ok"}
 
 
+# IDs de mensajes ya procesados (evita responder dos veces si el proveedor reintenta)
+_MENSAJES_VISTOS: OrderedDict[str, None] = OrderedDict()
+_MAX_VISTOS = 2000
+# Tareas en curso (referencia fuerte para que el GC no las cancele)
+_TAREAS: set[asyncio.Task] = set()
+# Un candado por cliente: sus mensajes se responden en orden, no en paralelo
+_CANDADOS: dict[str, asyncio.Lock] = {}
+
+
+def _ya_procesado(mensaje_id: str) -> bool:
+    """Marca el mensaje como visto. Retorna True si ya se habia recibido antes."""
+    if not mensaje_id:
+        return False
+    if mensaje_id in _MENSAJES_VISTOS:
+        return True
+    _MENSAJES_VISTOS[mensaje_id] = None
+    if len(_MENSAJES_VISTOS) > _MAX_VISTOS:
+        _MENSAJES_VISTOS.popitem(last=False)
+    return False
+
+
+async def _procesar_mensaje(msg):
+    """Procesa los mensajes de un mismo cliente de uno en uno."""
+    candado = _CANDADOS.setdefault(msg.telefono, asyncio.Lock())
+    async with candado:
+        await _responder(msg)
+
+
+async def _responder(msg):
+    """Transcribe (si es audio), genera la respuesta y la envia. Nunca lanza excepciones."""
+    try:
+        # Si es audio, transcribir antes de procesar
+        if msg.audio_id and not msg.texto:
+            audio_bytes = None
+            if hasattr(proveedor, "descargar_media"):
+                audio_bytes = await proveedor.descargar_media(msg.audio_id)
+            if audio_bytes:
+                msg.texto = await transcribir_audio(audio_bytes)
+                if msg.texto:
+                    logger.info(f"Audio transcrito de {msg.telefono}: {msg.texto}")
+                else:
+                    await proveedor.enviar_mensaje(
+                        msg.telefono,
+                        "No pude entender el audio. ¿Podrías escribirme tu consulta por texto?"
+                    )
+                    return
+            else:
+                await proveedor.enviar_mensaje(
+                    msg.telefono,
+                    "No pude procesar el audio. ¿Podrías escribirme tu consulta por texto?"
+                )
+                return
+
+        if not msg.texto:
+            return
+
+        logger.info(f"Mensaje de {msg.telefono}: {msg.texto}")
+
+        historial = await obtener_historial(msg.telefono)
+
+        # Intentar respuesta rapida (sin API) para ahorrar creditos
+        respuesta = intentar_respuesta_rapida(msg.texto, historial)
+        if respuesta:
+            logger.info(f"Respuesta rapida (sin API) a {msg.telefono}")
+            # El cliente pidio un vendedor → avisar al equipo, no solo dar los numeros
+            if respuesta == CONTACTO:
+                await notificar_equipo_ventas(
+                    msg.telefono, msg.texto, "pide hablar con un vendedor"
+                )
+        else:
+            respuesta = await generar_respuesta(msg.texto, historial, telefono=msg.telefono)
+
+        # Primer contacto: el cliente siempre debe saber que habla con un agente virtual
+        if not historial:
+            if isinstance(respuesta, dict):
+                if NOMBRE_AGENTE not in respuesta.get("texto", ""):
+                    respuesta["texto"] = f"{PRESENTACION}\n\n{respuesta.get('texto', '')}"
+            elif NOMBRE_AGENTE not in respuesta:
+                respuesta = f"{PRESENTACION}\n\n{respuesta}"
+
+        texto = respuesta.get("texto", "") if isinstance(respuesta, dict) else respuesta
+        pdf_path = respuesta.get("pdf_path") if isinstance(respuesta, dict) else None
+
+        await guardar_mensaje(msg.telefono, "user", msg.texto)
+        await guardar_mensaje(msg.telefono, "assistant", texto)
+
+        # Enviar texto primero, luego el PDF (si existe)
+        if not await proveedor.enviar_mensaje(msg.telefono, texto):
+            logger.error(f"No se pudo enviar la respuesta a {msg.telefono}")
+        if pdf_path:
+            enviado = await proveedor.enviar_documento(
+                msg.telefono, pdf_path,
+                caption="Cotización SPARMAP, C.A.",
+            )
+            if not enviado:
+                logger.error(f"No se pudo enviar el PDF {pdf_path} a {msg.telefono}")
+        logger.info(f"Respuesta{' + PDF' if pdf_path else ''} a {msg.telefono}: {texto}")
+
+    except Exception as e:
+        logger.exception(f"Error procesando mensaje de {msg.telefono}: {type(e).__name__} {e}")
+
+
 @app.post("/webhook")
 async def webhook_handler(request: Request):
     """
     Recibe mensajes de WhatsApp via el proveedor configurado.
-    Procesa el mensaje, genera respuesta con Claude y la envía de vuelta.
+    Responde 200 de inmediato y procesa cada mensaje en segundo plano, para que
+    el proveedor no corte por timeout ni reintente mientras Claude/Odoo trabajan.
     """
     try:
-        # Parsear webhook — el proveedor normaliza el formato
         mensajes = await proveedor.parsear_webhook(request)
-
-        for msg in mensajes:
-            # Si es audio, transcribir antes de procesar
-            if not msg.es_propio and msg.audio_id and not msg.texto:
-                audio_bytes = None
-                if hasattr(proveedor, "descargar_media"):
-                    audio_bytes = await proveedor.descargar_media(msg.audio_id)
-                if audio_bytes:
-                    msg.texto = await transcribir_audio(audio_bytes)
-                    if msg.texto:
-                        logger.info(f"Audio transcrito de {msg.telefono}: {msg.texto}")
-                    else:
-                        await proveedor.enviar_mensaje(
-                            msg.telefono,
-                            "No pude entender el audio. ¿Podrías escribirme tu consulta por texto?"
-                        )
-                        continue
-                else:
-                    await proveedor.enviar_mensaje(
-                        msg.telefono,
-                        "No pude procesar el audio. ¿Podrías escribirme tu consulta por texto?"
-                    )
-                    continue
-
-            if msg.es_propio or not msg.texto:
-                continue
-
-            logger.info(f"Mensaje de {msg.telefono}: {msg.texto}")
-
-            historial = await obtener_historial(msg.telefono)
-
-            # Intentar respuesta rapida (sin API) para ahorrar creditos
-            respuesta = intentar_respuesta_rapida(msg.texto, historial)
-            if respuesta:
-                logger.info(f"Respuesta rapida (sin API) a {msg.telefono}")
-                # El cliente pidio un vendedor → avisar al equipo, no solo dar los numeros
-                if respuesta == CONTACTO:
-                    await notificar_equipo_ventas(
-                        msg.telefono, msg.texto, "pide hablar con un vendedor"
-                    )
-            else:
-                respuesta = await generar_respuesta(msg.texto, historial, telefono=msg.telefono)
-
-            # Primer contacto: el cliente siempre debe saber que habla con un agente virtual
-            if not historial:
-                if isinstance(respuesta, dict):
-                    if NOMBRE_AGENTE not in respuesta.get("texto", ""):
-                        respuesta["texto"] = f"{PRESENTACION}\n\n{respuesta.get('texto', '')}"
-                elif NOMBRE_AGENTE not in respuesta:
-                    respuesta = f"{PRESENTACION}\n\n{respuesta}"
-
-            # Manejar respuesta con PDF (cotizacion)
-            if isinstance(respuesta, dict):
-                texto = respuesta.get("texto", "")
-                pdf_path = respuesta.get("pdf_path")
-
-                await guardar_mensaje(msg.telefono, "user", msg.texto)
-                await guardar_mensaje(msg.telefono, "assistant", texto)
-
-                # Enviar texto primero, luego el PDF
-                await proveedor.enviar_mensaje(msg.telefono, texto)
-                if pdf_path:
-                    await proveedor.enviar_documento(
-                        msg.telefono, pdf_path,
-                        caption="Cotización SPARMAP, C.A.",
-                    )
-                logger.info(f"Respuesta + PDF a {msg.telefono}")
-            else:
-                await guardar_mensaje(msg.telefono, "user", msg.texto)
-                await guardar_mensaje(msg.telefono, "assistant", respuesta)
-                await proveedor.enviar_mensaje(msg.telefono, respuesta)
-                logger.info(f"Respuesta a {msg.telefono}: {respuesta}")
-
-        return {"status": "ok"}
-
     except Exception as e:
-        logger.error(f"Error en webhook: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Error parseando webhook: {type(e).__name__} {e}")
+        return {"status": "ignored"}
+
+    for msg in mensajes:
+        if msg.es_propio or (not msg.texto and not msg.audio_id):
+            continue
+        if _ya_procesado(msg.mensaje_id):
+            logger.info(f"Mensaje duplicado ignorado: {msg.mensaje_id}")
+            continue
+        tarea = asyncio.create_task(_procesar_mensaje(msg))
+        _TAREAS.add(tarea)
+        tarea.add_done_callback(_TAREAS.discard)
+
+    return {"status": "ok"}
 
 
-@app.get("/reporte-diario")
+@app.get("/reporte-diario", dependencies=[Depends(_exigir_clave_reporte)])
 async def reporte_diario():
     """
     Genera el reporte diario del negocio en PDF.
@@ -263,7 +324,7 @@ async def reporte_diario():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/reporte-diario/enviar/{telefono}")
+@app.post("/reporte-diario/enviar/{telefono}", dependencies=[Depends(_exigir_clave_reporte)])
 async def enviar_reporte_diario(telefono: str):
     """Genera el reporte diario y lo envia por WhatsApp al numero indicado."""
     if not ODOO_ENABLED:

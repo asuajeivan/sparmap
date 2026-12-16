@@ -99,7 +99,7 @@ async def generar_respuesta(mensaje: str, historial: list[dict], telefono: str =
         herramientas = HERRAMIENTAS_CLAUDE + [HERRAMIENTA_NOTIFICAR]
 
     try:
-        respuesta = await _llamar_claude(mensajes, herramientas, telefono)
+        respuesta = await _llamar_claude(mensajes, herramientas, telefono, mensaje=mensaje)
         return respuesta
     except Exception as e:
         logger.error(f"Error generando respuesta: {e}")
@@ -111,6 +111,7 @@ async def _llamar_claude(
     herramientas: list[dict],
     telefono: str = None,
     max_iteraciones: int = 5,
+    mensaje: str = "",
 ) -> str:
     """
     Loop de tool_use: llama a Claude, ejecuta herramientas si las pide,
@@ -121,6 +122,8 @@ async def _llamar_claude(
     system_prompt = _cargar_system_prompt()
     mensajes_actuales = list(mensajes)
     pdf_path = None  # Se llena si se genera una cotizacion
+    from agent.escalamiento import SeguimientoTurno
+    seguimiento = SeguimientoTurno(telefono, mensaje)
 
     for iteracion in range(max_iteraciones):
         kwargs = {
@@ -134,13 +137,12 @@ async def _llamar_claude(
 
         response = await client.messages.create(**kwargs)
 
+        texto = "\n\n".join(b.text for b in response.content if b.type == "text").strip()
+
         # ── Respuesta de texto final ──────────────────────────────────────────
         if response.stop_reason == "end_turn":
-            texto = next(
-                (bloque.text for bloque in response.content if hasattr(bloque, "text")),
-                None
-            )
             if texto:
+                texto = await seguimiento.cerrar(texto)
                 if pdf_path:
                     return {"texto": texto, "pdf_path": pdf_path}
                 return texto
@@ -184,6 +186,7 @@ async def _llamar_claude(
                     resultado = ejecutar_herramienta(nombre, argumentos)
 
                 logger.info(f"Resultado {nombre}: exito={resultado.get('exito')}")
+                seguimiento.registrar(nombre, resultado, texto)
 
                 # Capturar ruta del PDF si se genero una cotizacion
                 if nombre == "generar_cotizacion" and resultado.get("exito") and resultado.get("ruta_pdf"):

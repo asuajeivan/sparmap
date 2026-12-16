@@ -159,7 +159,7 @@ async def generar_respuesta(mensaje: str, historial: list[dict], telefono: str =
         herramientas_gemini = _convertir_herramientas_a_gemini(HERRAMIENTAS_CLAUDE + [HERRAMIENTA_NOTIFICAR])
 
     try:
-        respuesta = await _llamar_gemini(contenidos, herramientas_gemini, telefono)
+        respuesta = await _llamar_gemini(contenidos, herramientas_gemini, telefono, mensaje=mensaje)
         return respuesta
     except Exception as e:
         logger.error(f"Error generando respuesta: {e}")
@@ -171,6 +171,7 @@ async def _llamar_gemini(
     herramientas: list,
     telefono: str = None,
     max_iteraciones: int = 5,
+    mensaje: str = "",
 ) -> str | dict:
     """
     Loop de function calling: llama a Gemini, ejecuta herramientas si las pide,
@@ -179,6 +180,8 @@ async def _llamar_gemini(
     system_prompt = _cargar_system_prompt()
     contenidos_actuales = list(contenidos)
     pdf_path = None
+    from agent.escalamiento import SeguimientoTurno
+    seguimiento = SeguimientoTurno(telefono, mensaje)
 
     config = types.GenerateContentConfig(
         system_instruction=system_prompt,
@@ -204,10 +207,12 @@ async def _llamar_gemini(
             elif part.text:
                 text_parts.append(part.text)
 
+        texto = " ".join(text_parts).strip()
+
         # ── Sin function calls → respuesta final ────────────────────────────
         if not function_calls:
-            texto = " ".join(text_parts).strip()
             if texto:
+                texto = await seguimiento.cerrar(texto)
                 if pdf_path:
                     return {"texto": texto, "pdf_path": pdf_path}
                 return texto
@@ -244,6 +249,7 @@ async def _llamar_gemini(
                 resultado = ejecutar_herramienta(nombre, argumentos)
 
             logger.info(f"Resultado {nombre}: exito={resultado.get('exito')}")
+            seguimiento.registrar(nombre, resultado, texto)
 
             if nombre == "generar_cotizacion" and resultado.get("exito") and resultado.get("ruta_pdf"):
                 pdf_path = resultado["ruta_pdf"]

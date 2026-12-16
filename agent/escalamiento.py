@@ -6,8 +6,10 @@
 # para que tome el caso. Los vendedores se asignan por turnos (round-robin).
 
 import os
+import re
 import time
 import logging
+import unicodedata
 from itertools import cycle
 
 logger = logging.getLogger("agentkit")
@@ -89,8 +91,104 @@ async def notificar_equipo_ventas(
     return {
         "exito": True,
         "datos": {"asesor_asignado": _formatear_numero(vendedor)},
-        "mensaje": "El asesor ya fue notificado y contactara al cliente.",
+        "mensaje": (
+            "El asesor ya fue notificado y contactara al cliente. El cliente aun NO ha visto "
+            "ningun texto tuyo de este turno: escribe ahora la respuesta completa."
+        ),
     }
+
+
+# ── Garantia de aviso ────────────────────────────────────────────────────────
+
+# Frases con las que el modelo afirma que un asesor ya esta al tanto del caso.
+# "nos pondremos en contacto" (texto de pago de las cotizaciones) NO cuenta.
+_PROMESA_AVISO = re.compile(
+    r"\b(?:"
+    r"(?:le|les) (?:pase|avise|notifique|informe)"
+    r"|pase tu (?:consulta|solicitud|caso)"
+    r"|(?:fue|fueron|esta|estan|quedo) (?:notificad|avisad|escalad|informad)[oa]s?"
+    r"|(?:te|se) (?:va|van) a (?:escribir|contactar|llamar|comunicar|poner en contacto)"
+    r"|te (?:escribira|contactara|llamara)n?"
+    r"|se (?:comunican|comunicaran?|pondran?) (?:en contacto )?contigo"
+    r"|se pondran? en contacto"
+    r"|para que te (?:escriba|contacte|llame)n?"
+    r")\b"
+)
+
+_HERRAMIENTAS_BUSQUEDA = {"buscar_producto", "obtener_catalogo"}
+
+_AVISO_FALLIDO = (
+    "No pude resolver tu consulta por aqui ni avisarle a un asesor en este momento. "
+    "Escribeles directo y te atienden:\n"
+    "*Asesor 1:* +58 412-0399694\n"
+    "*Asesor 2:* +58 412-0402832"
+)
+
+
+def promete_aviso(texto: str) -> bool:
+    """True si el texto le dice al cliente que un asesor ya fue avisado o lo va a contactar."""
+    sin_acentos = "".join(
+        c for c in unicodedata.normalize("NFKD", texto.lower()) if not unicodedata.combining(c)
+    )
+    return bool(_PROMESA_AVISO.search(sin_acentos))
+
+
+def _aviso_reciente(telefono_cliente: str) -> bool:
+    previo = _ultimo_aviso.get((telefono_cliente or "").split("@")[0])
+    return bool(previo) and time.time() - previo[0] < _VENTANA_DEDUP_SEG
+
+
+class SeguimientoTurno:
+    """
+    Registra las herramientas usadas en un turno y, antes de responder, garantiza
+    que lo que se le dice al cliente sobre el asesor sea cierto:
+      - ninguna busqueda dio resultados, o el texto promete un asesor, y nadie
+        fue avisado → se avisa desde aqui
+      - se aviso pero el texto final no lo menciona → se completa
+      - no se pudo avisar → se dan los numeros en vez de una promesa falsa
+    """
+
+    def __init__(self, telefono: str, mensaje: str):
+        self.telefono = telefono or ""
+        self.mensaje = mensaje
+        self.busquedas = 0
+        self.con_resultados = 0
+        self.aviso: dict | None = None  # resultado de notificar_equipo_ventas
+        self.texto_previo = ""          # texto que acompano a la llamada de aviso
+
+    def registrar(self, nombre: str, resultado: dict, texto: str = ""):
+        if nombre in _HERRAMIENTAS_BUSQUEDA:
+            self.busquedas += 1
+            if resultado.get("exito") and resultado.get("datos"):
+                self.con_resultados += 1
+        elif nombre == "notificar_equipo_ventas":
+            # Un aviso exitoso no se pisa con un reintento fallido
+            if not (self.aviso and self.aviso.get("exito")):
+                self.aviso = resultado
+            self.texto_previo = texto.strip() or self.texto_previo
+
+    async def cerrar(self, texto: str) -> str:
+        """Retorna el texto final para el cliente, avisando al equipo si hacia falta."""
+        sin_resultados = self.busquedas > 0 and self.con_resultados == 0
+        promete = promete_aviso(texto)
+
+        if self.aviso is None:
+            if not sin_resultados and not (promete and not _aviso_reciente(self.telefono)):
+                return texto
+            logger.warning(f"El modelo no aviso al equipo por {self.telefono} — se avisa desde el codigo")
+            self.aviso = await notificar_equipo_ventas(
+                self.telefono, self.mensaje,
+                "busqueda sin resultados" if sin_resultados else "otro",
+            )
+
+        if not self.aviso.get("exito"):
+            return _AVISO_FALLIDO if promete else f"{texto}\n\n{_AVISO_FALLIDO}"
+        if promete:
+            return texto
+        if promete_aviso(self.texto_previo):
+            return f"{self.texto_previo}\n\n{texto}"
+        asesor = self.aviso["datos"]["asesor_asignado"]
+        return f"Ya le pase tu consulta a nuestro asesor (*{asesor}*), que te va a escribir en breve.\n\n{texto}"
 
 
 # ── Definicion de herramienta para el modelo (formato Claude) ───────────────
