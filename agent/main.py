@@ -9,10 +9,12 @@ Funciona con cualquier proveedor (Twilio, Meta) gracias a la capa de providers.
 import os
 import asyncio
 import logging
+import secrets
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import Depends, FastAPI, Request, HTTPException
 from fastapi.responses import PlainTextResponse, FileResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from dotenv import load_dotenv
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -125,10 +127,29 @@ async def health_check():
     return {"status": "ok", "service": "agentkit"}
 
 
+_basic = HTTPBasic(auto_error=False)
+
+
+def _exigir_clave_reporte(credenciales: HTTPBasicCredentials | None = Depends(_basic)):
+    """
+    Protege los datos financieros. El navegador pide usuario y clave: el usuario
+    puede ser cualquiera, la clave es REPORTE_CLAVE. Sin REPORTE_CLAVE, queda cerrado.
+    """
+    clave = os.getenv("REPORTE_CLAVE", "")
+    if not clave:
+        raise HTTPException(status_code=503, detail="Reportes deshabilitados: falta REPORTE_CLAVE")
+    if not credenciales or not secrets.compare_digest(credenciales.password.encode(), clave.encode()):
+        raise HTTPException(
+            status_code=401, detail="Clave incorrecta", headers={"WWW-Authenticate": "Basic"}
+        )
+
+
 @app.get("/output/{filename}")
-async def servir_output(filename: str):
-    """Sirve archivos de la carpeta output (PDFs de cotizaciones/reportes)."""
+async def servir_output(filename: str, credenciales: HTTPBasicCredentials | None = Depends(_basic)):
+    """Sirve PDFs de la carpeta output. Solo las cotizaciones (COT-) son publicas."""
     from pathlib import Path
+    if not filename.startswith("COT-"):
+        _exigir_clave_reporte(credenciales)
     filepath = Path(__file__).parent.parent / "output" / filename
     if not filepath.exists() or not filepath.is_file():
         raise HTTPException(status_code=404, detail="Archivo no encontrado")
@@ -272,7 +293,7 @@ async def webhook_handler(request: Request):
     return {"status": "ok"}
 
 
-@app.get("/reporte-diario")
+@app.get("/reporte-diario", dependencies=[Depends(_exigir_clave_reporte)])
 async def reporte_diario():
     """
     Genera el reporte diario del negocio en PDF.
@@ -303,7 +324,7 @@ async def reporte_diario():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/reporte-diario/enviar/{telefono}")
+@app.post("/reporte-diario/enviar/{telefono}", dependencies=[Depends(_exigir_clave_reporte)])
 async def enviar_reporte_diario(telefono: str):
     """Genera el reporte diario y lo envia por WhatsApp al numero indicado."""
     if not ODOO_ENABLED:
