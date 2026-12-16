@@ -39,6 +39,20 @@ def _quitar_acentos(texto: str) -> str:
 # PRODUCTOS Y CATALOGO
 # ═══════════════════════════════════════════════════════════════
 
+def _nombre_con_variante(p: dict) -> str:
+    """
+    Nombre del producto con su variante y sin el codigo interno.
+    '[THW-2/12AZ] CABLE 12 AWG (Azul)' → 'CABLE 12 AWG (Azul)'.
+    Con "name" a secas, los colores de un mismo cable se ven como productos
+    repetidos y el modelo los cuenta como si fueran unidades en stock.
+    """
+    nombre = p.get("display_name") or p["name"]
+    codigo = p.get("default_code")
+    if codigo:
+        nombre = nombre.removeprefix(f"[{codigo}]")
+    return " ".join(nombre.split())
+
+
 def buscar_producto(nombre: str) -> dict:
     """
     Busca productos en el catalogo por nombre (busqueda flexible).
@@ -52,7 +66,7 @@ def buscar_producto(nombre: str) -> dict:
     # Normalizar: quitar acentos para buscar ambas variantes
     nombre_limpio = _quitar_acentos(nombre.strip())
     palabras = nombre_limpio.split()
-    campos_busqueda = ["name", "list_price", "qty_available", "default_code", "categ_id"]
+    campos_busqueda = ["name", "display_name", "list_price", "qty_available", "default_code", "categ_id"]
     opts = {"fields": campos_busqueda, "limit": 20, "order": "qty_available desc, name asc"}
     base_domain = [["active", "=", True], ["sale_ok", "=", True], ["qty_available", ">", 0]]
 
@@ -86,7 +100,7 @@ def buscar_producto(nombre: str) -> dict:
     productos = [
         {
             "id": p["id"],
-            "nombre": p["name"],
+            "nombre": _nombre_con_variante(p),
             "precio": p["list_price"],
             "categoria": p["categ_id"][1] if p.get("categ_id") else "",
         }
@@ -138,7 +152,7 @@ def obtener_catalogo(categoria: str = "") -> dict:
         "product.product", "search_read",
         [dominio],
         {
-            "fields": ["name", "list_price", "qty_available", "default_code", "categ_id"],
+            "fields": ["name", "display_name", "list_price", "qty_available", "default_code", "categ_id"],
             "limit": 50,
             "order": "categ_id, name asc",
         }
@@ -171,7 +185,7 @@ def obtener_catalogo(categoria: str = "") -> dict:
         if cat_short not in por_categoria:
             por_categoria[cat_short] = []
         por_categoria[cat_short].append({
-            "nombre": p["name"],
+            "nombre": _nombre_con_variante(p),
             "precio": p["list_price"],
         })
 
@@ -537,19 +551,19 @@ def generar_cotizacion(productos: list[dict], cliente_nombre: str = "", cliente_
             prod_data = _odoo.llamar(
                 "product.product", "read",
                 [[product_id]],
-                {"fields": ["id", "name", "list_price", "qty_available"]},
+                {"fields": ["id", "name", "display_name", "default_code", "list_price", "qty_available"]},
             )
             if prod_data and prod_data[0].get("qty_available", 0) > 0:
                 prod = prod_data[0]
                 productos_cotizacion.append({
                     "product_id": prod["id"],
-                    "nombre": prod["name"],
+                    "nombre": _nombre_con_variante(prod),
                     "precio": prod["list_price"],
                     "cantidad": cantidad,
                 })
                 continue
             # Producto sin stock — registrar para bloquear cotizacion
-            nombre_sin_stock = prod_data[0]["name"] if prod_data else (nombre or f"ID {product_id}")
+            nombre_sin_stock = _nombre_con_variante(prod_data[0]) if prod_data else (nombre or f"ID {product_id}")
             sin_stock.append(nombre_sin_stock)
             logger.warning(f"Producto {product_id} sin stock al generar cotizacion")
             continue
@@ -558,7 +572,7 @@ def generar_cotizacion(productos: list[dict], cliente_nombre: str = "", cliente_
         nombre_limpio = _quitar_acentos(nombre.strip())
         import re
         palabras = [p for p in re.split(r'[\s/\(\)\-]+', nombre_limpio) if len(p) > 1 or p.isdigit()]
-        campos = ["id", "name", "list_price", "qty_available"]
+        campos = ["id", "name", "display_name", "default_code", "list_price", "qty_available"]
         opts = {"fields": campos, "limit": 1, "order": "qty_available desc"}
         base_domain = [["active", "=", True], ["sale_ok", "=", True], ["qty_available", ">", 0]]
 
@@ -583,7 +597,7 @@ def generar_cotizacion(productos: list[dict], cliente_nombre: str = "", cliente_
             prod = resultados[0]
             productos_cotizacion.append({
                 "product_id": prod["id"],
-                "nombre": prod["name"],
+                "nombre": _nombre_con_variante(prod),
                 "precio": prod["list_price"],
                 "cantidad": cantidad,
             })
