@@ -24,7 +24,8 @@ def cargar_config_prompts() -> dict:
 
 def cargar_system_prompt() -> str:
     config = cargar_config_prompts()
-    return config.get("system_prompt", "Eres un asistente util. Responde en espanol.")
+    from agent.vacaciones import instruccion_prompt
+    return config.get("system_prompt", "Eres un asistente util. Responde en espanol.") + instruccion_prompt()
 
 
 def obtener_mensaje_error() -> str:

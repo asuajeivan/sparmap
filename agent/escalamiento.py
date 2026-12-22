@@ -12,6 +12,8 @@ import logging
 import unicodedata
 from itertools import cycle
 
+from agent.vacaciones import cuando_escribe_asesor
+
 logger = logging.getLogger("agentkit")
 
 # ── Identidad del agente ─────────────────────────────────────────────────────
@@ -92,7 +94,7 @@ async def notificar_equipo_ventas(
         "exito": True,
         "datos": {"asesor_asignado": _formatear_numero(vendedor)},
         "mensaje": (
-            "El asesor ya fue notificado y contactara al cliente. El cliente aun NO ha visto "
+            f"El asesor ya fue notificado y contactara al cliente {cuando_escribe_asesor()}. El cliente aun NO ha visto "
             "ningun texto tuyo de este turno: escribe ahora la respuesta completa."
         ),
     }
@@ -188,7 +190,7 @@ class SeguimientoTurno:
         if promete_aviso(self.texto_previo):
             return f"{self.texto_previo}\n\n{texto}"
         asesor = self.aviso["datos"]["asesor_asignado"]
-        return f"Ya le pase tu consulta a nuestro asesor (*{asesor}*), que te va a escribir en breve.\n\n{texto}"
+        return f"Ya le pase tu consulta a nuestro asesor (*{asesor}*), que te va a escribir {cuando_escribe_asesor()}.\n\n{texto}"
 
 
 # ── Definicion de herramienta para el modelo (formato Claude) ───────────────

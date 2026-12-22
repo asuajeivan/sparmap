@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timezone, timedelta
 
 from agent.escalamiento import NOMBRE_AGENTE
+from agent.vacaciones import aviso, cuando_escribe_asesor
 
 # Zona horaria Venezuela (UTC-4)
 _VET = timezone(timedelta(hours=-4))
@@ -30,6 +31,7 @@ _BIENVENIDA = (
     "{saludo}! Soy *" + NOMBRE_AGENTE + "*, el asistente virtual (inteligencia "
     "artificial) de *SPARMAP, C.A.* — tu aliado en suministros electricos e "
     "ingenieria en Acarigua.\n\n"
+    "{aviso}"
     "Por este chat puedes:\n"
     "- Consultar productos y disponibilidad\n"
     "- Conocer precios al instante\n"
@@ -67,13 +69,24 @@ _GRACIAS = (
     "https://sparmap.com.ve/shop"
 )
 
-CONTACTO = (
-    "Ya le avise a nuestro equipo de ventas y un asesor te va a escribir en breve.\n\n"
+_CONTACTO = (
+    "Ya le avise a nuestro equipo de ventas y un asesor te va a escribir {cuando}.\n\n"
     "Si prefieres, tambien puedes escribirles directo:\n"
     "*Asesor 1:* +58 412-0399694\n"
     "*Asesor 2:* +58 412-0402832\n\n"
     "O visitanos en tienda: Local 05, C.C Rosita, Acarigua."
 )
+
+
+def respuesta_contacto() -> str:
+    return _CONTACTO.format(cuando=cuando_escribe_asesor())
+
+
+def _con_aviso(texto: str) -> str:
+    """Antepone el aviso de vacaciones, si lo hay."""
+    nota = aviso()
+    return f"{nota}\n\n{texto}" if nota else texto
+
 
 # ── Patrones de deteccion ────────────────────────────────────────────────────
 
@@ -96,6 +109,8 @@ _PATRONES_HORARIO = {
     "horario", "hora", "que hora abren", "a que hora abren",
     "a que hora cierran", "estan abiertos", "abren hoy",
     "horario de atencion", "cuando abren", "cuando cierran",
+    "vacaciones", "estan trabajando", "estan laborando", "cuando vuelven",
+    "cuando regresan", "cuando reabren", "estan cerrados",
 }
 
 _PATRONES_UBICACION = {
@@ -235,17 +250,20 @@ def intentar_respuesta_rapida(mensaje: str, historial: list[dict]) -> str | None
     # Saludo → bienvenida (solo si no hay historial o historial muy corto)
     if not relevante and _coincide(norm, _PATRONES_SALUDO):
         if len(historial) <= 2:
-            return _BIENVENIDA.format(saludo=_saludo_por_hora())
+            nota = aviso()
+            return _BIENVENIDA.format(
+                saludo=_saludo_por_hora(), aviso=f"{nota}\n\n" if nota else ""
+            )
         # Si ya hay conversacion, un saludo corto sin bienvenida completa
         return f"{_saludo_por_hora()}! En que te puedo ayudar?"
 
     # Horario
     if not relevante and _coincide(norm, _PATRONES_HORARIO):
-        return _HORARIO
+        return _con_aviso(_HORARIO)
 
     # Ubicacion
     if _coincide(norm, _PATRONES_UBICACION):
-        return _UBICACION
+        return _con_aviso(_UBICACION)
 
     # Gracias
     if _coincide(norm, _PATRONES_GRACIAS):
@@ -254,7 +272,7 @@ def intentar_respuesta_rapida(mensaje: str, historial: list[dict]) -> str | None
     # Contacto / vendedores (si el mensaje habla de un producto, que lo maneje la IA)
     pide_contacto = any(re.search(rf"\b{re.escape(p)}\b", norm) for p in _PATRONES_CONTACTO)
     if pide_contacto and not relevante:
-        return CONTACTO
+        return respuesta_contacto()
 
     # ── Filtro de relevancia (Capa 1) ────────────────────────────────────────
     # Si el mensaje no tiene palabras del dominio electrico, responder sin API.

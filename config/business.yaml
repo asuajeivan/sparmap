@@ -26,6 +26,11 @@ negocio:
     - "Estudios de calidad de energia"
     - "Despachos a nivel nacional"
 
+# Dia en que se REABRE. Hasta el dia anterior el agente avisa que estan de vacaciones;
+# ese dia el aviso se apaga solo. Para desactivarlo, dejar regreso vacio.
+vacaciones:
+  regreso: "2027-01-11"
+
 agente:
   nombre: "Chispa"  # se toma de AGENTE_NOMBRE en .env
   tono: "neutral, directo y servicial"
