@@ -46,11 +46,12 @@ def _cargar_system_prompt() -> str:
     config = _cargar_config_prompts()
     base = config.get("system_prompt", "Eres un asistente útil. Responde en español.")
     from agent.escalamiento import NOMBRE_AGENTE
+    from agent.vacaciones import instruccion_prompt
     base = base.replace("{{AGENTE}}", NOMBRE_AGENTE)
 
     if ODOO_ENABLED:
         base += "\nTienes acceso al inventario de Odoo. Usa buscar_producto para productos especificos, obtener_catalogo para listas por categoria."
-    return base
+    return base + instruccion_prompt()
 
 
 def _mensaje_error() -> str:

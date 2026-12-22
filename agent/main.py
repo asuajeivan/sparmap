@@ -21,9 +21,10 @@ from apscheduler.triggers.cron import CronTrigger
 
 from agent.memory import inicializar_db, guardar_mensaje, obtener_historial
 from agent.providers import obtener_proveedor
-from agent.respuestas_rapidas import intentar_respuesta_rapida, CONTACTO
+from agent.respuestas_rapidas import intentar_respuesta_rapida, respuesta_contacto
 from agent.escalamiento import NOMBRE_AGENTE, PRESENTACION, notificar_equipo_ventas
 from agent.transcripcion import transcribir_audio
+from agent.vacaciones import agregar_aviso
 
 # Seleccionar el cerebro según AI_PROVIDER y ODOO_ENABLED
 ODOO_ENABLED = os.getenv("ODOO_ENABLED", "false").lower() == "true"
@@ -230,7 +231,7 @@ async def _responder(msg):
         if respuesta:
             logger.info(f"Respuesta rapida (sin API) a {msg.telefono}")
             # El cliente pidio un vendedor → avisar al equipo, no solo dar los numeros
-            if respuesta == CONTACTO:
+            if respuesta == respuesta_contacto():
                 await notificar_equipo_ventas(
                     msg.telefono, msg.texto, "pide hablar con un vendedor"
                 )
@@ -247,6 +248,7 @@ async def _responder(msg):
 
         texto = respuesta.get("texto", "") if isinstance(respuesta, dict) else respuesta
         pdf_path = respuesta.get("pdf_path") if isinstance(respuesta, dict) else None
+        texto = agregar_aviso(texto, historial, con_pdf=bool(pdf_path))
 
         await guardar_mensaje(msg.telefono, "user", msg.texto)
         await guardar_mensaje(msg.telefono, "assistant", texto)
